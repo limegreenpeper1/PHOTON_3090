@@ -1,0 +1,328 @@
+"""Inspect GGUF models and automatically package trained PHOTON HierGen weights."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import numpy as np
+
+from gguf import GGUFReader, GGUFWriter, GGMLQuantizationType, GGUFValueType
+
+FORMATS = {"inkling2_photon","photon_hiergen"}
+PORTABLE = "photon-hiergen-portable-v1"
+DEFAULT_WORKER = Path(__file__).resolve().parent/".build"/("photon-core.exe" if os.name=="nt" else "photon-core")
+
+
+def get(reader,key):
+    field=reader.get_field(key)
+    if field is None:
+        raise ValueError(f"GGUF metadata is missing {key}")
+    return field.contents()
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream,"sha256").hexdigest()
+
+
+def read_source(path):
+    try:
+        return GGUFReader(path)
+    except ValueError as error:
+        if "is not a valid GGMLQuantizationType" not in str(error):
+            raise
+        raise ValueError(f"{error}. Install gguf-py from the llama.cpp source used to build the worker.") from error
+
+
+def source_readers(path):
+    reader=read_source(path)
+    count=reader.get_field("split.count")
+    if count is None or count.contents()==1:
+        return [reader]
+    count=count.contents()
+    match=re.fullmatch(r"(.+)-(\d{5})-of-(\d{5})\.gguf",path.name,re.IGNORECASE)
+    if not match or not 2<=count<=99999 or int(match[3])!=count:
+        raise ValueError("invalid split GGUF filename or shard count")
+    readers=[]
+    for index in range(count):
+        shard=path.with_name(f"{match[1]}-{index+1:05d}-of-{count:05d}{path.suffix}")
+        if not shard.is_file():
+            raise ValueError(f"missing GGUF shard: {shard.name}")
+        part=reader if shard==path else read_source(shard)
+        if (get(part,"split.no")!=index or get(part,"split.count")!=count
+                or part.endianess!=reader.endianess):
+            raise ValueError(f"inconsistent GGUF shard metadata: {shard.name}")
+        readers.append(part)
+    expected=get(readers[0],"split.tensors.count")
+    names=[tensor.name for part in readers for tensor in part.tensors]
+    if len(names)!=expected or len(names)!=len(set(names)):
+        raise ValueError("split GGUF tensor count or names do not match the shard metadata")
+    return readers
+
+
+def inspect_readers(path,readers):
+    architecture=get(readers[0],"general.architecture")
+    tensors={t.name:t for reader in readers for t in reader.tensors}
+    embedding=tensors.get("token_embd.weight")
+    role=("photon_weights" if architecture in FORMATS else
+          "embedding_schema_present" if embedding is not None else "unrecognized_embedding_schema")
+    return {"path":str(path.resolve()),"architecture":architecture,"role":role,
+            "embedding_shape":list(map(int,embedding.shape)) if embedding is not None else None,
+            "tensor_count":len(tensors),
+            "tensor_types":sorted({tensor.tensor_type.name for tensor in tensors.values()}),
+            "shards":len(readers)}
+
+
+def inspect(path):
+    return inspect_readers(path,source_readers(path))
+
+
+def merge_source(readers,path):
+    source=readers[0]
+    writer=GGUFWriter(path,get(source,"general.architecture"),endianess=source.endianess)
+    writer.data_alignment=source.alignment
+    try:
+        for field in source.fields.values():
+            if (not field.types or field.name=="general.architecture"
+                    or field.name.startswith(("split.","GGUF."))):
+                continue
+            subtype=field.types[1] if len(field.types)>1 else None
+            writer.add_key_value(field.name,field.contents(),field.types[0],subtype)
+        for part in readers:
+            for tensor in part.tensors:
+                writer.add_tensor_info(tensor.name,tensor.data.shape,tensor.data.dtype,
+                                       tensor.n_bytes,raw_dtype=tensor.tensor_type)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_ti_data_to_file()
+        for part in readers:
+            for tensor in part.tensors:
+                writer.write_tensor_data(tensor.data,tensor_endianess=part.endianess)
+    finally:
+        writer.close()
+
+
+def metadata(weights):
+    reader=GGUFReader(weights)
+    architecture=get(reader,"general.architecture")
+    if architecture not in FORMATS:
+        raise ValueError(f"{weights} does not contain supported trained HierGen weights")
+    source=get(reader,"photon.source_sha256")
+    if not isinstance(source,str) or not re.fullmatch("[0-9a-f]{64}",source):
+        raise ValueError("invalid source GGUF fingerprint in PHOTON weights")
+    info={"source_sha256":source}
+    for name in ("chunk_size","prefix_tokens","training_steps","rank","prompt_tail_tokens"):
+        field=reader.get_field("photon."+name)
+        if field is None and name=="prompt_tail_tokens":
+            info[name]=0
+        elif field is None or field.types!=[GGUFValueType.UINT32]:
+            raise ValueError(f"invalid unsigned integer metadata for photon.{name}")
+        else:
+            info[name]=int(field.contents())
+    return reader,info
+
+
+def find_sidecar(source,explicit,directories):
+    if explicit is not None:
+        return explicit.resolve()
+    matched=[]
+    for directory in sorted({p.resolve() for p in directories}):
+        for path in sorted(directory.glob("*.gguf")):
+            try:
+                _,info=metadata(path)
+            except (ValueError,OSError,TypeError,OverflowError):
+                continue
+            if info["source_sha256"]==source:
+                matched.append((info["training_steps"],path.resolve()))
+    if not matched:
+        return None
+    newest=max(step for step,_ in matched)
+    best={path for step,path in matched if step==newest}
+    if len(best)>1:
+        raise ValueError("multiple equally ranked weight files; select one with --sidecar")
+    return next(iter(best))
+
+
+def validate_weights(reader,info,width):
+    chunk,prefix,rank,tail=(info[k] for k in ("chunk_size","prefix_tokens","rank","prompt_tail_tokens"))
+    if not (4<=chunk<=2048 and chunk%4==0 and 2<=prefix<=32 and 1<=rank<=256
+            and 0<=tail<chunk and info["training_steps"]>0):
+        raise ValueError("unsupported HierGen training dimensions")
+    shapes={
+        "chunk_weights":(chunk,), "chunk_down":(width*4,rank), "chunk_up":(rank,width),
+        "converter_down":(width,rank), "converter_up":(rank,width*prefix),
+        "converter_gate":(width,prefix), "converter_bias":(width,prefix),"embedding_rms":(1,),
+    }
+    tensors={t.name:t for t in reader.tensors}
+    if "photon.salience" in tensors:
+        shapes["salience"]=(width,)
+    for name,shape in shapes.items():
+        tensor=tensors.get("photon."+name)
+        if tensor is None or tuple(tensor.shape) != shape or tensor.tensor_type != GGMLQuantizationType.F32:
+            raise ValueError(f"PHOTON tensor photon.{name} must be F32 with GGUF shape {shape}")
+        if not np.isfinite(tensor.data).all():
+            raise ValueError(f"PHOTON tensor photon.{name} has non-finite values")
+    weights=tensors["photon.chunk_weights"].data
+    scale=tensors["photon.embedding_rms"].data.reshape(-1)[0]
+    if (weights<0).any() or abs(float(weights.sum(dtype=np.float64))-1.0)>=1e-4 or scale<=0:
+        raise ValueError("invalid HierGen chunk weights or embedding scale")
+
+
+def convert(args):
+    if args.output.suffix.lower()!=".photon":
+        raise ValueError("output path must end in .photon")
+    if args.output.exists():
+        raise FileExistsError(args.output)
+    source_path=args.gguf.resolve()
+    readers=source_readers(source_path)
+    layout=inspect_readers(source_path,readers)
+    if layout["role"]!="embedding_schema_present":
+        raise ValueError(f"{layout['architecture']} needs a decoder adapter exposing token embeddings")
+    if not args.sidecar and not args.sidecar_dir:
+        args.sidecar_dir=[source_path.parent]
+    if len(readers)==1:
+        del readers
+        return convert_source(args,source_path,layout)
+    with tempfile.TemporaryDirectory(prefix="photon-gguf-",dir=args.output.parent) as folder:
+        merged=Path(folder)/"base.gguf"
+        merge_source(readers,merged)
+        del readers
+        return convert_source(args,merged,layout)
+
+
+def convert_source(args,source_path,layout):
+    from bundle import pack
+    source_hash=digest(source_path)
+    sidecar=find_sidecar(source_hash,args.sidecar,args.sidecar_dir)
+    check=subprocess.run([str(args.worker.resolve()),"check-portable",str(source_path)],
+                         encoding="utf-8",capture_output=True,check=False,timeout=240,
+                         env=dict(os.environ,CUDA_VISIBLE_DEVICES=""))
+    if check.returncode:
+        errors=check.stderr.rstrip().splitlines()
+        reason=next((line for line in reversed(errors) if "error loading model:" in line),
+                    errors[-1] if errors else "native compatibility check failed")
+        raise ValueError(reason)
+    parity=json.loads(check.stdout)
+    with tempfile.TemporaryDirectory() as temporary:
+        calibration=None
+        if sidecar is None:
+            args.calibration_max_tokens=min(args.calibration_max_tokens,parity["context"])
+            sidecar=Path(temporary)/"hierarchy.gguf"
+            if args.train is None:
+                args.train,args.validation=auto_corpus(Path(temporary),args.chunk)
+            calibration=calibrate(args,source_path,source_hash,sidecar,parity)
+        reader,info=metadata(sidecar)
+        try:
+            if info["source_sha256"] != source_hash:
+                raise ValueError("trained PHOTON weights do not match the source GGUF SHA-256")
+            validate_weights(reader,info,layout["embedding_shape"][0])
+            inkling_profile=(layout["architecture"]=="inkling2_loop"
+                             and get(reader,"general.architecture")=="inkling2_photon")
+        finally:
+            del reader  # Windows cannot remove a calibration file while it is mapped.
+        retrieval=args.retrieval_tokens if args.retrieval_tokens is not None else 0 if calibration else 32
+        hierarchy={k:v for k,v in info.items() if k!="rank"}
+        hierarchy.update(weights=str(sidecar),retrieval_tokens=retrieval,
+                         tool_context_tokens=768 if inkling_profile else 0,
+                         active_turn_tokens=384 if inkling_profile else 0,
+                         weights_sha256=digest(sidecar))
+        manifest={"format":PORTABLE,"source":parity["source"],"hierarchy":hierarchy,
+                  "compatibility":{k:v for k,v in parity.items() if k!="source"}}
+        if calibration:manifest["calibration"]=calibration
+        print(pack(manifest,args.output))
+
+
+def calibrate(args,source,source_hash,sidecar,parity):
+    from calibration_data import TorchBackendUnavailable
+    token_conditioned=parity.get("embedding_interface")=="token-conditioned"
+    if token_conditioned and args.calibration_backend=="torch":
+        raise ValueError("this model requires native calibration for its token-conditioned inputs")
+    if not token_conditioned and args.calibration_backend!="native":
+        try:
+            from calibrate import train
+            return train(args,source,source_hash,sidecar)
+        except (ImportError,TorchBackendUnavailable):
+            if args.calibration_backend=="torch":
+                raise
+    from calibrate_native import train
+    return train(args,source,source_hash,sidecar)
+
+
+def auto_corpus(directory,chunk):
+    import random
+    seed=1778
+    rng=random.Random(seed)
+    codes=set()
+    for split,count in (("train",8),("validation",4)):
+        with (directory/(split+".jsonl")).open("w",encoding="utf-8") as stream:
+            for _ in range(count):
+                code=rng.randrange(100,1000)
+                while code in codes:code=rng.randrange(100,1000)
+                codes.add(code)
+                filler="".join(f"Item {i}: review complete.\n" for i in range(chunk//5+2))
+                prompt=f"Inventory record: the active package code is {code}.\n{filler}Question: What is the active package code?\nAnswer:\n"
+                stream.write(json.dumps({"prompt":prompt,"response":str(code)+".\n"})+"\n")
+    return directory/"train.jsonl",directory/"validation.jsonl"
+
+
+def run(args):
+    from bundle import resolve
+    config=resolve(args.bundle,args.bundle_cache)
+    with subprocess.Popen([str(args.worker.resolve()),"run-internal",
+                           str(args.max_tokens),str(args.threads),args.device],
+                          stdin=subprocess.PIPE,encoding="utf-8") as process:
+        process.communicate(json.dumps(config,ensure_ascii=False)+"\n"+sys.stdin.read())
+        return process.returncode
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker",type=Path,default=DEFAULT_WORKER)
+    commands=parser.add_subparsers(dest="command",required=True)
+    view=commands.add_parser("inspect",help="Read model information without allocating inference memory")
+    view.add_argument("gguf",type=Path)
+    make=commands.add_parser("convert",help="Convert a GGUF into a single .photon file")
+    make.add_argument("gguf",type=Path)
+    make.add_argument("output",type=Path)
+    make.add_argument("--sidecar",type=Path)
+    make.add_argument("--sidecar-dir",type=Path,action="append",default=[])
+    make.add_argument("--retrieval-tokens",type=int,choices=range(65),metavar="0–64")
+    make.add_argument("--train",type=Path)
+    make.add_argument("--validation",type=Path)
+    make.add_argument("--chunk",type=int,default=64)
+    make.add_argument("--tail",type=int,default=16)
+    make.add_argument("--prefix",type=int,default=4)
+    make.add_argument("--rank",type=int,default=16)
+    make.add_argument("--steps",type=int,default=8)
+    make.add_argument("--lr",type=float,default=3e-4)
+    make.add_argument("--calibration-device",choices=("metal","cpu"),default="metal")
+    make.add_argument("--calibration-backend",choices=("auto","torch","native"),default="auto")
+    make.add_argument("--calibration-max-tokens",type=int,default=1024)
+    start=commands.add_parser("run",help="Generate from stdin using a .photon file")
+    start.add_argument("bundle",type=Path)
+    start.add_argument("--bundle-cache",type=Path,default=Path(".photon/bundles"))
+    start.add_argument("--device",choices=("metal","cpu"),default="metal")
+    start.add_argument("--threads",type=int,default=8)
+    start.add_argument("--max-tokens",type=int,default=128)
+    args=parser.parse_args()
+    try:
+        if args.command=="inspect":
+            print(json.dumps(inspect(args.gguf),ensure_ascii=False,indent=2))
+        elif args.command=="convert":
+            if bool(args.train)!=bool(args.validation):
+                parser.error("--train and --validation must be supplied together")
+            convert(args)
+        else:
+            return run(args)
+    except (OSError,ValueError,TypeError,KeyError,RuntimeError,ImportError,subprocess.TimeoutExpired) as error:
+        print(f"photon-converter: {error}",file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__=="__main__":
+    sys.exit(main())

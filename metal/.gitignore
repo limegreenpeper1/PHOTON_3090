@@ -1,0 +1,7 @@
+.DS_Store
+.build/
+.deps/
+.photon/
+__pycache__/
+*.pyc
+*.photon
