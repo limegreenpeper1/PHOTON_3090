@@ -1,5 +1,7 @@
 # PHOTON Rebuilt
 
+> **Modified version** of [kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver): adds an RTX 3090 build note and benchmarks — see [RTX3090.md](RTX3090.md).
+
 Dr. Yuma Ichikawa of Fujitsu's Artificial Intelligence Research Institute granted permission to publish this independent implementation for **noncommercial, no-fee use only**.
 
 PHOTON Rebuilt was independently implemented using the published PHOTON paper as a reference.  

@@ -1,5 +1,7 @@
 # PHOTON Rebuilt
 
+> **改変版**: [kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver](https://github.com/kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver) に RTX 3090 でのビルド手順とベンチマークを追加したものです。[RTX3090.md](RTX3090.md) を参照してください。
+
 本再構築実装は、富士通人工知能研究所の市川佑馬先生より、**非商用かつ無償での利用に限る**条件で公開の許可をいただいています。
 
 PHOTON Rebuiltは、PHOTONの公開論文を参考にした独自実装です。  
